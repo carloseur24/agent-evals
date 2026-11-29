@@ -14,6 +14,7 @@
     "from-session": "node scripts/from-session.mjs",
     "guard:test": "node --test guardrails/tests/harness-guard.test.mjs",
     "quick:test": "node --test plugins/quick-agent/quick-agent.test.mjs",
+    "postgoal:test": "node --test plugins/post-goal-review/post-goal-review.test.mjs",
     "install:guardrails": "bash guardrails/scripts/install.sh",
     "doctor:guardrails": "node guardrails/scripts/doctor.mjs"
   }
