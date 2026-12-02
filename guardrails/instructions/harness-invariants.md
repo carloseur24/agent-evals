@@ -2,7 +2,7 @@
 # Harness invariants
 
 - **Fast changes** (one named file, exact CSS/copy/literal value, no behavior/state/auth/DB/API change) get four lookups, then an edit or one concrete question. The global `harness-guard` plugin enforces this.
-- **Plan execution** uses the global `plan-orchestrator` agent. It has no code-edit or shell capability, so it must delegate one phase at a time.
+- **Plan execution** uses the global `plan-orchestrator` agent. It has no code-edit or shell capability, so it must delegate one phase at a time. Git work — read-only `status`/`diff`/`log` included — goes to the `git-operator` subagent; a session without shell never reports "no git access".
 - **Agent switch = new permission profile.** Once the user switches the session to a write-capable agent such as `build`, do not carry the previous agent's denials into it; the new profile applies. State a permission boundary once per conversation.
 - The plugin also requires one `subagent` call per plan phase before code edits are allowed. Plan files may still be ticked directly, and delegated child sessions are not gated.
 - **Protected branches:** agents never commit, merge, or push on `main` or `master`. Work on a feature branch. If authentication is unavailable, stop; never substitute `gh auth git-credential` or another credential path without explicit user instruction.
@@ -10,4 +10,6 @@
 - **Explanations:** when the user asks to explain, teach, or help them understand something, use the Feynman technique plus contrasting examples by default: a plain-language mechanism, a concrete analogy, then one good approach and one bad approach with the failure each causes. The user should not have to name the technique or ask for examples.
 - **Explanation formatting:** write for ADHD/dyslexic readability even when the user has neither. Use short paragraphs of one to three sentences, one idea per paragraph, descriptive headings, bullet lists for comparisons, bold key terms, generous white space, and separate labeled blocks for good and bad examples. Never deliver a dense wall of text.
 - `HARNESS_GUARD=log` records would-block decisions without blocking. `HARNESS_GUARD=off` disables enforcement.
+- **A second violation in one session is a KILL.** Quarantine the agent; never re-delegate the same prompt.
+- **No eval, no agent.** Every new or changed agent ships with an eval case in the same change.
 <!-- harness-invariants:end -->
