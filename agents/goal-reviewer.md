@@ -51,7 +51,7 @@ the goal, and you do not touch its delivered artifacts.
 
 ## Procedure
 
-1. Load the global `ops-post-goal-review` skill and follow it. It is the source
+1. Load the bundled `ops-post-goal-review` skill and follow it. It is the source
    of truth for the audit, the skill format and the verification commands.
 2. Reconstruct the flow from the digest you were given plus cheap reads:
    - the user goal and constraints,
