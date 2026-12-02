@@ -24,6 +24,9 @@ templates/fixture/        starting point for a fast or subagent fixture
 templates/fixture-delegation/  starting point for a delegated plan fixture
 agents/*.md               global agents; one link is installed per file
 plugins/quick-agent/      fast_search/fast_fetch tools and runtime circuit breakers
+plugins/post-goal-review/ one queued goal-reviewer run per substantial turn
+skills/                   harness-owned workflow skill (ops-post-goal-review),
+                          installed into ~/.config/opencode/skills
 docs/baseline.md          model/agent/case baseline and recorded runs
 docs/plan.md              original build plan and phase record
 docs/factory.md           capture a real session into a case in ~30 minutes
@@ -56,7 +59,8 @@ bash scripts/install.sh
 ```
 
 The installer is idempotent: it creates the fixed symlinks below, publishes one
-link per file in `agents/` and one per entry in `plugins/`, and syncs the
+link per file in `agents/`, one per entry in `plugins/`, and one per bundled
+skill in `skills/`, and syncs the
 managed `harness-invariants` block in `~/.config/opencode/AGENTS.md`:
 
 ```text
@@ -64,13 +68,15 @@ managed `harness-invariants` block in `~/.config/opencode/AGENTS.md`:
 ~/.config/opencode/evals                -> <repo>/runner
 ~/.config/opencode/agents/<name>.md     -> <repo>/agents/<name>.md
 ~/.config/opencode/plugins/<name>       -> <repo>/plugins/<name>
+~/.config/opencode/skills/<name>        -> <repo>/skills/<name>
 ~/.config/opencode/plugins/harness-guard.js -> <repo>/guardrails/plugins/harness-guard.js
 ~/.config/opencode/agents/plan-orchestrator.md -> <repo>/guardrails/agents/plan-orchestrator.md
 ~/.config/opencode/agent-guardrails     -> <repo>/guardrails
 ```
 
-Adding a global agent or plugin is: add the file under `agents/` or `plugins/`,
-rerun `bash scripts/install.sh`, and restart OpenCode. The doctor verifies that
+Adding a global agent, plugin or bundled skill is: add the file under `agents/`,
+`plugins/` or `skills/`, rerun `bash scripts/install.sh`, and restart OpenCode.
+The doctor verifies that
 every published agent is registered and every plugin entry is linked.
 
 Existing links to the same target are left alone. A real file, real directory,
