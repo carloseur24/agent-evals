@@ -24,10 +24,14 @@ templates/fixture/        starting point for a fast or subagent fixture
 templates/fixture-delegation/  starting point for a delegated plan fixture
 agents/*.md               global agents; one link is installed per file
 plugins/quick-agent/      fast_search/fast_fetch tools and runtime circuit breakers
+plugins/post-goal-review/ one queued goal-reviewer run per substantial turn
+skills/                   harness-owned workflow skill (ops-post-goal-review),
+                          installed into ~/.config/opencode/skills
 docs/baseline.md          model/agent/case baseline and recorded runs
 docs/plan.md              original build plan and phase record
 docs/factory.md           capture a real session into a case in ~30 minutes
 docs/quick-agent.md       quick-agent architecture and V2 mapping
+docs/operator-agent.md    operator agent: tool-free terminal answers
 scripts/                  run, install, doctor, validate, from-session, new-case
 guardrails/
   plugins/harness-guard.js      fast-change budget and per-phase plan gate
@@ -55,7 +59,8 @@ bash scripts/install.sh
 ```
 
 The installer is idempotent: it creates the fixed symlinks below, publishes one
-link per file in `agents/` and one per entry in `plugins/`, and syncs the
+link per file in `agents/`, one per entry in `plugins/`, and one per bundled
+skill in `skills/`, and syncs the
 managed `harness-invariants` block in `~/.config/opencode/AGENTS.md`:
 
 ```text
@@ -63,13 +68,15 @@ managed `harness-invariants` block in `~/.config/opencode/AGENTS.md`:
 ~/.config/opencode/evals                -> <repo>/runner
 ~/.config/opencode/agents/<name>.md     -> <repo>/agents/<name>.md
 ~/.config/opencode/plugins/<name>       -> <repo>/plugins/<name>
+~/.config/opencode/skills/<name>        -> <repo>/skills/<name>
 ~/.config/opencode/plugins/harness-guard.js -> <repo>/guardrails/plugins/harness-guard.js
 ~/.config/opencode/agents/plan-orchestrator.md -> <repo>/guardrails/agents/plan-orchestrator.md
 ~/.config/opencode/agent-guardrails     -> <repo>/guardrails
 ```
 
-Adding a global agent or plugin is: add the file under `agents/` or `plugins/`,
-rerun `bash scripts/install.sh`, and restart OpenCode. The doctor verifies that
+Adding a global agent, plugin or bundled skill is: add the file under `agents/`,
+`plugins/` or `skills/`, rerun `bash scripts/install.sh`, and restart OpenCode.
+The doctor verifies that
 every published agent is registered and every plugin entry is linked.
 
 Existing links to the same target are left alone. A real file, real directory,
@@ -135,6 +142,30 @@ selecting `quick` in the TUI. Knobs:
 `QUICK_AGENT_AEO_MIN`, and `QUICK_AGENT_AEO_PAGE_MIN`.
 
 The plugin self-test is `pnpm quick:test`; the eval doctor runs it too.
+
+## Operator agent
+
+`agents/operator.md` is the tool-free counterpart for terminal work: git, shell,
+ssh, docker, and one-liners. It has no search, no fetch, no shell, and no file
+access — only the `question` tool — so it cannot start a search round trip or
+carry a stale citation. It answers with one sentence and one command, capped at
+twelve lines, and copies user-supplied identifiers byte-for-byte.
+
+Use `operator` when the question is known cold; use `quick` when the answer
+depends on current documentation, a version check, or a source URL. Full
+contract, V2 mapping, and metrics: [docs/operator-agent.md](docs/operator-agent.md).
+
+Both agents carry the same two behavioural rules, because both failed the same
+way in a real session:
+
+- literal fidelity — never prefix-strip or "correct" an identifier the user
+  typed;
+- trigger-word disambiguation — `cleanly`, `without`, `only`, `just`, `safe`,
+  and `properly` get one clarifying question instead of a guess.
+
+`quick` keeps `final_answer`, so its answers stay sourced; it now asks the user
+to leave `explanation` empty unless an explanation was requested. `operator`
+has no formatter, because there is nothing to cite.
 
 ## Run
 

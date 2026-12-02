@@ -2,8 +2,8 @@
 # Install the runtime guardrails into the OpenCode config paths.
 #
 # Creates:
-#   ~/.config/opencode/plugins/harness-guard.js
-#     -> <repo>/guardrails/plugins/harness-guard.js
+#   ~/.config/opencode/plugins/<name>.js
+#     -> <repo>/guardrails/plugins/<name>.js   (one link per plugin)
 #   ~/.config/opencode/agents/plan-orchestrator.md
 #     -> <repo>/guardrails/agents/plan-orchestrator.md
 #   ~/.config/opencode/agent-guardrails
@@ -34,7 +34,7 @@ usage() {
 Install the runtime guardrails into the OpenCode config paths.
 
 Creates:
-  ~/.config/opencode/plugins/harness-guard.js -> <repo>/guardrails/plugins/harness-guard.js
+  ~/.config/opencode/plugins/<name>.js -> <repo>/guardrails/plugins/<name>.js
   ~/.config/opencode/agents/plan-orchestrator.md -> <repo>/guardrails/agents/plan-orchestrator.md
   ~/.config/opencode/agent-guardrails -> <repo>/guardrails
 
@@ -95,7 +95,13 @@ link_path() {
     echo "linked $link_path -> $target"
 }
 
-link_path "$GUARDRAILS/plugins/harness-guard.js" "$CONFIG_HOME/plugins/harness-guard.js"
+# Publish every runtime plugin in guardrails/plugins/ as one link, so adding a
+# plugin means adding the file and rerunning this installer.
+for plugin in "$GUARDRAILS"/plugins/*.js; do
+    [ -f "$plugin" ] || continue
+    link_path "$plugin" "$CONFIG_HOME/plugins/${plugin##*/}"
+done
+
 link_path "$GUARDRAILS/agents/plan-orchestrator.md" "$CONFIG_HOME/agents/plan-orchestrator.md"
 link_path "$GUARDRAILS" "$CONFIG_HOME/agent-guardrails"
 

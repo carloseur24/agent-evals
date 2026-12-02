@@ -6,10 +6,11 @@
 #   ~/.config/opencode/evals             -> <repo>/runner
 #   ~/.config/opencode/agents/<name>.md  -> <repo>/agents/<name>.md
 #   ~/.config/opencode/plugins/<name>    -> <repo>/plugins/<name>
+#   ~/.config/opencode/skills/<name>     -> <repo>/skills/<name>
 #
-# Every Markdown file in agents/ and every entry in plugins/ is published as
-# one link, so adding an agent or a plugin means adding the file and rerunning
-# this installer.
+# Every Markdown file in agents/, every entry in plugins/ and every bundled
+# skill in skills/ is published as one link, so adding an agent, a plugin or a
+# skill means adding the file and rerunning this installer.
 #
 # Also runs guardrails/scripts/install.sh, which wires the runtime guardrails
 # and syncs the managed harness-invariants block in AGENTS.md.
@@ -42,10 +43,12 @@ Creates:
                                            (one link per agent file)
   ~/.config/opencode/plugins/<name>       -> <repo>/plugins/<name>
                                            (one link per plugin entry)
+  ~/.config/opencode/skills/<name>        -> <repo>/skills/<name>
+                                           (one link per bundled skill)
 
-Every Markdown file in agents/ and every entry in plugins/ is published as one
-link, so adding an agent or a plugin means adding the file and rerunning this
-installer.
+Every Markdown file in agents/, every entry in plugins/ and every bundled skill
+in skills/ is published as one link, so adding an agent, a plugin or a skill
+means adding the file and rerunning this installer.
 
 Also runs guardrails/scripts/install.sh for the runtime guardrails:
   ~/.config/opencode/plugins/harness-guard.js -> <repo>/guardrails/plugins/harness-guard.js
@@ -121,6 +124,13 @@ done
 for plugin in "$ROOT"/plugins/*; do
     [ -e "$plugin" ] || continue
     link_path "$plugin" "$CONFIG_HOME/plugins/${plugin##*/}"
+done
+
+# Publish every harness-owned workflow skill, so a skill ships with the repo
+# that uses it. Only directories carrying a SKILL.md are skills.
+for skill in "$ROOT"/skills/*; do
+    [ -f "$skill/SKILL.md" ] || continue
+    link_path "$skill" "$CONFIG_HOME/skills/${skill##*/}"
 done
 
 if [ "$FORCE" -eq 1 ]; then
