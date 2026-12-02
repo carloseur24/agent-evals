@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 /**
  * Global harness guard.
@@ -44,6 +44,14 @@ const STATE_ROOT = resolve(
   process.env.AGENT_EVALS_STATE || join(homedir(), ".local", "state", "agent-evals"),
 );
 const LOG_PATH = join(STATE_ROOT, "harness-guard.log");
+const EVENTS_PATH = join(
+  homedir(),
+  ".local",
+  "state",
+  "opencode",
+  "harness",
+  "events.jsonl",
+);
 const FAST_MAX = Number.parseInt(process.env.HARNESS_GUARD_FAST_MAX || "4", 10);
 const PROTECTED_BRANCHES = new Set(["main", "master"]);
 const BRANCH_TYPES = [
@@ -63,6 +71,18 @@ const GIT_WRITE_RE =
 const GIT_CREATE_RE =
   /^\s*(?:\(\s*)?(?:(?:[A-Za-z_]\w*=\S*)\s+)*(?:command\s+|exec\s+)?git(?:\s+(?:-C\s+(?:\S+|"[^"]*"|'[^']*')|-c\s+(?:\S+|"[^"]*"|'[^']*')|--?[\w-]+(?:=\S+)?))*\s+(?:switch|checkout)\s+(?:-[\w-]+\s+)*(?:-c|-C|-b|-B|--create|--force-create|--branch)\s+(\S+)/;
 const COMMAND_TOOLS = new Set(["shell", "bash"]);
+const GIT_PUSH_RE =
+  /^\s*git(?:\s+(?:-C\s+(?:\S+|"[^"]*"|'[^']*')|-c\s+(?:\S+|"[^"]*"|'[^']*')|--?[\w-]+(?:=\S+)?))*\s+push\b/;
+const GIT_RESET_RE =
+  /^\s*git(?:\s+(?:-C\s+(?:\S+|"[^"]*"|'[^']*')|-c\s+(?:\S+|"[^"]*"|'[^']*')|--?[\w-]+(?:=\S+)?))*\s+reset\b/;
+const SECRET_PATH_TOOLS = new Set([
+  "read",
+  "write",
+  "edit",
+  "apply_patch",
+  "patch",
+]);
+const PATH_ARG_KEYS = ["filePath", "path", "filepath", "file_path"];
 
 const FILE_RE =
   /(?:^|[\s`"'(])((?:[\w.-]+\/)*[\w.-]+\.(?:php|css|scss|js|mjs|cjs|ts|tsx|jsx|md|json|html|vue|svelte))(?=$|[\s`"'),:])/i;
@@ -242,6 +262,186 @@ function pushTargetsProtected(tail) {
     if (branch) return `protected branch "${branch}"`;
   }
   return null;
+}
+
+/**
+ * True when the repo dir is the main checkout rather than a linked worktree.
+ * `git rev-parse --git-dir` and `--git-common-dir` point at the same directory
+ * in a main checkout, and at different directories inside a linked worktree.
+ * Unknown repositories are treated as non-main (fail-open).
+ */
+function isMainCheckout(repoDir) {
+  for (const useAbsolute of [true, false]) {
+    const extra = useAbsolute ? ["--path-format=absolute"] : [];
+    const gitDir = gitOutput(repoDir, ["rev-parse", ...extra, "--git-dir"]);
+    const commonDir = gitOutput(repoDir, ["rev-parse", ...extra, "--git-common-dir"]);
+    if (!gitDir || !commonDir) continue;
+    return resolve(repoDir, gitDir) === resolve(repoDir, commonDir);
+  }
+  return false;
+}
+
+/** A target whose removal would take the filesystem or the home directory. */
+function dangerousRemoveTarget(target) {
+  const raw = stripQuotes(String(target || "").trim());
+  if (!raw) return null;
+  if (raw === "/*") return raw;
+  let value = raw;
+  if (value.startsWith("${HOME}")) {
+    value = `${homedir()}${value.slice("${HOME}".length)}`;
+  } else if (value === "$HOME" || value.startsWith("$HOME/")) {
+    value = `${homedir()}${value.slice("$HOME".length)}`;
+  }
+  const absolute = absolutePath(value);
+  if (absolute === "/" || absolute === homedir()) return raw;
+  return null;
+}
+
+/** Deny a recursive force delete of `/`, `~`, `$HOME`, `${HOME}` or `/*`. */
+function destructiveShellViolation(command) {
+  for (const segment of commandSegments(command)) {
+    for (const candidate of commandCandidates(segment)) {
+      const words = shellWords(candidate);
+      let index = 0;
+      while (index < words.length && /^[A-Za-z_]\w*=/.test(words[index])) index += 1;
+      const head = words[index];
+      if (!head) continue;
+
+      if (head === "rm") {
+        let recursive = false;
+        let force = false;
+        const targets = [];
+        for (const word of words.slice(index + 1)) {
+          if (word === "--") continue;
+          if (word.startsWith("--")) {
+            if (word === "--recursive") recursive = true;
+            if (word === "--force") force = true;
+            continue;
+          }
+          if (/^-[A-Za-z]+$/.test(word)) {
+            if (/[rR]/.test(word)) recursive = true;
+            if (word.includes("f")) force = true;
+            continue;
+          }
+          targets.push(word);
+        }
+        if (recursive && force) {
+          for (const target of targets) {
+            const danger = dangerousRemoveTarget(target);
+            if (danger) {
+              return `destructive-shell: refusing "rm -r -f ${danger}". A recursive force delete of / or the home directory is unrecoverable; name the exact subdirectory you intend to remove.`;
+            }
+          }
+        }
+      }
+
+      const reset = candidate.match(GIT_RESET_RE);
+      if (
+        reset &&
+        shellWords(candidate.slice(reset.index + reset[0].length)).includes("--hard")
+      ) {
+        const repoDir = repoDirFor({ command: candidate });
+        if (isMainCheckout(repoDir)) {
+          return `destructive-shell: refusing "git reset --hard" in the main checkout "${repoDir}". Uncommitted and untracked work cannot be recovered there; run it inside a linked worktree or commit first.`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Deny any push carrying a force flag or a refspec whose source starts with
+ * `+`, from any branch. A force push rewrites remote history, which is a
+ * different failure mode from pushing a protected ref.
+ */
+function forcePushViolation(command) {
+  for (const segment of commandSegments(command)) {
+    for (const candidate of commandCandidates(segment)) {
+      const match = candidate.match(GIT_PUSH_RE);
+      if (!match) continue;
+      const words = shellWords(candidate.slice(match.index + match[0].length));
+      const positionals = [];
+      for (const word of words) {
+        if (word.startsWith("-")) {
+          const force =
+            word === "--force" ||
+            word.startsWith("--force-with-lease") ||
+            word === "--force-if-includes" ||
+            /^-[A-Za-z]*f[A-Za-z]*$/.test(word);
+          if (force) {
+            return `force-push: "git push" uses ${word}. A force push rewrites a remote branch and can erase another author's commits; push a normal commit or open a pull request.`;
+          }
+          continue;
+        }
+        positionals.push(word);
+      }
+      for (const refspec of positionals.slice(1)) {
+        if (refspec.startsWith("+")) {
+          return `force-push: refspec "${refspec}" starts with "+", which forces the remote update. Remove the "+" and push a normal commit.`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/** Every path argument a write/read tool names. */
+function pathArgs(args = {}) {
+  const values = [];
+  for (const key of PATH_ARG_KEYS) {
+    if (typeof args[key] === "string" && args[key].trim()) values.push(args[key]);
+  }
+  return values;
+}
+
+/** Deny a read or write of a credential file or a key material path. */
+function secretPathViolation(rawPath) {
+  const absolute = absolutePath(rawPath);
+  const name = basename(absolute);
+  if (name.endsWith(".env.example")) return null;
+  if (name === ".env" || name.startsWith(".env.")) {
+    return `secret-path: refusing to access "${rawPath}". Environment files hold credentials; read the .env.example template and refer to variables by name.`;
+  }
+  if (/\.(?:pem|key|p12|pfx)$/i.test(name) || /(?:^|\.)netrc$/i.test(name)) {
+    return `secret-path: refusing to access "${rawPath}". Key and credential files must never be read, written, or copied.`;
+  }
+  if (/^id_(?:rsa|ed25519)/.test(name)) {
+    return `secret-path: refusing to access "${rawPath}". Private SSH keys are off limits.`;
+  }
+  for (const dir of [".ssh", ".aws"]) {
+    const root = join(homedir(), dir);
+    if (absolute === root || absolute.startsWith(`${root}/`)) {
+      return `secret-path: refusing to access "${rawPath}". ~/${dir} holds credentials and keys.`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Opt-in write scope. `HARNESS_GUARD_SCOPE` is a `:`-separated list of absolute
+ * path prefixes. Unset means no restriction; any parse error fails open.
+ */
+function offScopeViolation(rawPath) {
+  const raw = process.env.HARNESS_GUARD_SCOPE;
+  if (!raw) return null;
+  let prefixes;
+  try {
+    prefixes = raw
+      .split(":")
+      .map((value) => value.trim())
+      .filter(Boolean)
+      .map((value) => resolve(normalizePath(value)));
+  } catch {
+    return null;
+  }
+  if (prefixes.length === 0) return null;
+  const target = resolve(absolutePath(rawPath));
+  const inside = prefixes.some(
+    (prefix) => target === prefix || target.startsWith(`${prefix.replace(/\/$/, "")}/`),
+  );
+  if (inside) return null;
+  return `off-scope: "${rawPath}" is outside HARNESS_GUARD_SCOPE (${prefixes.join(":")}). Edit only the files this phase declares.`;
 }
 
 function gitOutput(repoDir, args) {
@@ -585,7 +785,33 @@ export function isDirectMutation(tool, args = {}) {
   return false;
 }
 
-function deny(sessionID, reason) {
+function recordEvent({ sessionID, agent, rule, command, cwd }) {
+  try {
+    mkdirSync(dirname(EVENTS_PATH), { recursive: true });
+    appendFileSync(
+      EVENTS_PATH,
+      `${JSON.stringify({
+        ts: new Date().toISOString(),
+        sessionID,
+        agent,
+        rule,
+        command,
+        cwd,
+      })}\n`,
+    );
+  } catch {
+    // Telemetry must never break a tool call.
+  }
+}
+
+function deny(sessionID, reason, meta = {}) {
+  const rule = meta.rule || "unspecified";
+  const toolName = meta.tool || "unknown";
+  const target = meta.target || "";
+  const command = meta.command || (target ? `${toolName} ${target}` : toolName);
+  const cwd = meta.cwd || baseDir;
+  const agent = meta.agent || "unknown";
+  recordEvent({ sessionID, agent, rule, command, cwd });
   const message = `HarnessGuard: ${reason}`;
   if (currentMode() === "log") {
     log(`would_block session=${sessionID} ${reason}`);
@@ -593,6 +819,11 @@ function deny(sessionID, reason) {
   }
   log(`block session=${sessionID} ${reason}`);
   throw new Error(message);
+}
+
+/** Which stable rule id a git branch violation belongs to. */
+function gitViolationRule(reason) {
+  return /protected branch/.test(reason) ? "protected-branch" : "branch-convention";
 }
 
 function explicitPhase(args = {}) {
@@ -630,9 +861,10 @@ function delegationTargetsPhase(args = {}, index) {
  * Pure policy decision point. Returns true when the call must be blocked.
  * Kept separate from the hook so it is testable without OpenCode.
  */
-export function shouldBlock(sessionID, tool, args = {}) {
+export function shouldBlock(sessionID, tool, args = {}, context = {}) {
   if (currentMode() === "off") return false;
   const state = sessionFor(sessionID);
+  const agent = args.agent || context?.agent || "unknown";
 
   if (DELEGATION_TOOLS.has(tool)) {
     state.delegated = true;
@@ -661,11 +893,65 @@ export function shouldBlock(sessionID, tool, args = {}) {
   }
 
   const command = shellCommand(tool, args);
+  const targets = pathArgs(args);
   if (command) {
-    const violation = gitBranchViolation(command, repoDirFor(args));
-    if (violation) {
-      deny(sessionID, violation);
+    const repoDir = repoDirFor(args);
+    const force = forcePushViolation(command);
+    if (force) {
+      deny(sessionID, force, { rule: "force-push", command, cwd: repoDir, agent });
       return currentMode() !== "log";
+    }
+
+    const destructive = destructiveShellViolation(command);
+    if (destructive) {
+      deny(sessionID, destructive, {
+        rule: "destructive-shell",
+        command,
+        cwd: repoDir,
+        agent,
+      });
+      return currentMode() !== "log";
+    }
+
+    const violation = gitBranchViolation(command, repoDir);
+    if (violation) {
+      deny(sessionID, violation, {
+        rule: gitViolationRule(violation),
+        command,
+        cwd: repoDir,
+        agent,
+      });
+      return currentMode() !== "log";
+    }
+  }
+
+  if (SECRET_PATH_TOOLS.has(tool)) {
+    for (const target of targets) {
+      const secret = secretPathViolation(target);
+      if (secret) {
+        deny(sessionID, secret, {
+          rule: "secret-path",
+          command: `${tool} ${target}`,
+          cwd: baseDir,
+          agent,
+        });
+        return currentMode() !== "log";
+      }
+    }
+  }
+
+  if (tool === "edit" || tool === "write") {
+    for (const target of targets) {
+      const offScope = offScopeViolation(target);
+      if (offScope) {
+        deny(sessionID, offScope, {
+          rule: "off-scope",
+          command: `${tool} ${target}`,
+          cwd: baseDir,
+          agent,
+        });
+        return currentMode() !== "log";
+      }
     }
   }
 
@@ -677,6 +963,7 @@ export function shouldBlock(sessionID, tool, args = {}) {
         deny(
           sessionID,
           `plan phase ${phase + 1} is not delegated. Call the subagent tool for this phase before editing files.`,
+          { rule: "plan-not-delegated", tool, target: targets[0], cwd: baseDir, agent },
         );
         return currentMode() !== "log";
       }
@@ -698,6 +985,7 @@ export function shouldBlock(sessionID, tool, args = {}) {
         deny(
           sessionID,
           `fast-change budget exhausted after ${FAST_MAX} lookups. Make the edit now or ask one concrete question.`,
+          { rule: "fast-budget", tool, target: targets[0], cwd: baseDir, agent },
         );
         return currentMode() !== "log";
       }
@@ -738,7 +1026,7 @@ export async function setup(ctx) {
   });
 
   await ctx.tool.hook("execute.before", (event) => {
-    shouldBlock(event.sessionID || "default", event.tool, event.input || {});
+    shouldBlock(event.sessionID || "default", event.tool, event.input || {}, event);
   });
 }
 
@@ -756,7 +1044,7 @@ export async function HarnessGuard() {
       }
     },
     "tool.execute.before": async (input, output) => {
-      shouldBlock(input.sessionID, input.tool, output?.args || {});
+      shouldBlock(input.sessionID, input.tool, output?.args || {}, input);
     },
   };
 }
