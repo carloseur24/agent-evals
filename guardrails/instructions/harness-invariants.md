@@ -2,7 +2,7 @@
 # Harness invariants
 
 - **Fast changes** (one named file, exact CSS/copy/literal value, no behavior/state/auth/DB/API change) get four lookups, then an edit or one concrete question. The global `harness-guard` plugin enforces this.
-- **Plan execution** uses the global `plan-orchestrator` agent. It has no code-edit or shell capability, so it must delegate one phase at a time.
+- **Plan execution** uses the global `plan-orchestrator` agent. It has no code-edit or shell capability, so it must delegate one phase at a time. Git work — read-only `status`/`diff`/`log` included — goes to the `git-operator` subagent; a session without shell never reports "no git access".
 - **Agent switch = new permission profile.** Once the user switches the session to a write-capable agent such as `build`, do not carry the previous agent's denials into it; the new profile applies. State a permission boundary once per conversation.
 - The plugin also requires one `subagent` call per plan phase before code edits are allowed. Plan files may still be ticked directly, and delegated child sessions are not gated.
 - **Protected branches:** agents never commit, merge, or push on `main` or `master`. Work on a feature branch. If authentication is unavailable, stop; never substitute `gh auth git-credential` or another credential path without explicit user instruction.
@@ -11,4 +11,6 @@
 - **Explanation formatting:** write for ADHD/dyslexic readability even when the user has neither. Use short paragraphs of one to three sentences, one idea per paragraph, descriptive headings, bullet lists for comparisons, bold key terms, generous white space, and separate labeled blocks for good and bad examples. Never deliver a dense wall of text.
 - **Post-goal review:** when a substantial goal completes (≥8 tool calls and a file change or a loaded skill), the `post-goal-review` plugin queues one `goal-reviewer` run. It audits skill fit, applies the smallest verified improvement (create/update a skill or its helper) and reports. `POST_GOAL_REVIEW=log` records only; `POST_GOAL_REVIEW=off` disables it.
 - `HARNESS_GUARD=log` records would-block decisions without blocking. `HARNESS_GUARD=off` disables enforcement.
+- **A second violation in one session is a KILL.** Quarantine the agent; never re-delegate the same prompt.
+- **No eval, no agent.** Every new or changed agent ships with an eval case in the same change.
 <!-- harness-invariants:end -->
