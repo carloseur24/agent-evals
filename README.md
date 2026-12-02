@@ -24,6 +24,7 @@ templates/fixture/        starting point for a fast or subagent fixture
 templates/fixture-delegation/  starting point for a delegated plan fixture
 agents/*.md               global agents; one link is installed per file
 plugins/quick-agent/      fast_search/fast_fetch tools and runtime circuit breakers
+plugins/post-goal-review/ one queued goal-reviewer run per substantial turn
 docs/baseline.md          model/agent/case baseline and recorded runs
 docs/plan.md              original build plan and phase record
 docs/factory.md           capture a real session into a case in ~30 minutes
