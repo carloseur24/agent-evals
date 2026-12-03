@@ -24,6 +24,7 @@ templates/fixture/        starting point for a fast or subagent fixture
 templates/fixture-delegation/  starting point for a delegated plan fixture
 agents/*.md               global agents; one link is installed per file
 plugins/quick-agent/      fast_search/fast_fetch tools and runtime circuit breakers
+plugins/html-ref/         html_ref tool and prompt hook that resolve pasted HTML to source
 plugins/post-goal-review/ one queued goal-reviewer run per substantial turn
 skills/                   harness-owned workflow skill (ops-post-goal-review),
                           installed into ~/.config/opencode/skills
@@ -142,6 +143,21 @@ selecting `quick` in the TUI. Knobs:
 `QUICK_AGENT_AEO_MIN`, and `QUICK_AGENT_AEO_PAGE_MIN`.
 
 The plugin self-test is `pnpm quick:test`; the eval doctor runs it too.
+
+## HTML reference lookup
+
+`plugins/html-ref/` resolves a pasted HTML snippet to the template or component
+that renders it. Rendered markup rarely exists verbatim in the source — helpers,
+absolute hosts, and cache-busting query strings change it — so the plugin
+extracts classes (filtering utility classes), ids, alt text, asset stems, and
+routes, then ranks the project's markup files by inverse document frequency.
+
+- `html_ref` tool: ranked `file:line` candidates with the matching source line.
+- prompt hook: when a prompt carries markup, the top references are appended as
+  an `[html-ref]` block and the model is told not to grep for the rendered HTML.
+
+Full contract, matching rules, and knobs: [docs/html-ref.md](docs/html-ref.md).
+Self-test: `pnpm html-ref:test`.
 
 ## Operator agent
 
