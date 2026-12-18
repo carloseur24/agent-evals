@@ -34,6 +34,14 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
  * explicit workdir, `git -C <dir>`, or a leading `cd <dir>`, then the session
  * directory, so a command is judged against the repo it actually touches.
  *
+ * Ship authorization: git push and GitHub PR/release write commands are refused
+ * unless the current user request explicitly asks to push, ship, open a PR, or
+ * merge a PR. Authorization belongs to that request only: every new user
+ * prompt resets it, and completing a PR (gh pr create/merge) consumes it until
+ * the user asks again. A delegated child session inherits the parent session's
+ * current authorization instead of treating its own task prompt as user
+ * approval, so an agent cannot authorize a push by wording a subagent prompt.
+ *
  * This is a constraint, not advice. Prose cannot enforce any invariant.
  *
  * Modes: HARNESS_GUARD=enforce (default), log, off.
@@ -73,6 +81,12 @@ const GIT_CREATE_RE =
 const COMMAND_TOOLS = new Set(["shell", "bash"]);
 const GIT_PUSH_RE =
   /^\s*git(?:\s+(?:-C\s+(?:\S+|"[^"]*"|'[^']*')|-c\s+(?:\S+|"[^"]*"|'[^']*')|--?[\w-]+(?:=\S+)?))*\s+push\b/;
+const GH_SHIP_RE =
+  /^\s*(?:\(\s*)?(?:(?:[A-Za-z_]\w*=\S*)\s+)*(?:command\s+|exec\s+)?gh(?:\s+(?:-R\s+\S+|--repo(?:=|\s+)\S+|--?[\w-]+(?:=\S+)?))*\s+(?:pr\s+(create|merge|ready|close|reopen|edit)|release\s+create)\b/;
+const SHIP_AUTH_RE =
+  /\b(?:push|ship|open\s+(?:a\s+|the\s+)?(?:new\s+)?pr|create\s+(?:a\s+|the\s+)?(?:new\s+)?pr|raise\s+(?:a\s+|the\s+)?(?:new\s+)?pr|open\s+(?:a\s+)?pull\s+request|create\s+(?:a\s+)?pull\s+request|merge\s+(?:the\s+)?(?:pr|pull\s+request)|new\s+pr)\b/gi;
+const NEGATION_RE =
+  /\b(?:don'?t|do\s+not|didn'?t|did\s+not|never|not|without|no|avoid|stop|cancel|skip|hold|wait)\b/i;
 const GIT_RESET_RE =
   /^\s*git(?:\s+(?:-C\s+(?:\S+|"[^"]*"|'[^']*')|-c\s+(?:\S+|"[^"]*"|'[^']*')|--?[\w-]+(?:=\S+)?))*\s+reset\b/;
 const SECRET_PATH_TOOLS = new Set([
@@ -731,17 +745,64 @@ function sessionFor(sessionID) {
       phases: [],
       currentPhase: -1,
       delegatedPhases: new Set(),
+      shipAuthorized: false,
+      shipCompleted: false,
     };
     sessions.set(sessionID, state);
   }
   return state;
 }
 
-function resetSession(sessionID, text, isChild = false) {
+/**
+ * True when the user message explicitly asks for a ship action, rejecting
+ * negations ("don't push", "without opening a PR") and non-request questions
+ * ("why did you push?"). Authorization is tied to the message, never the
+ * session lifetime.
+ */
+export function isShipAuthorized(text) {
+  const value = String(text || "");
+  SHIP_AUTH_RE.lastIndex = 0;
+  let match;
+  while ((match = SHIP_AUTH_RE.exec(value)) !== null) {
+    const start = match.index;
+    const end = start + match[0].length;
+    const boundary = Math.max(
+      value.lastIndexOf(".", start - 1),
+      value.lastIndexOf("!", start - 1),
+      value.lastIndexOf("?", start - 1),
+      value.lastIndexOf("\n", start - 1),
+    );
+    const sentenceStart = boundary + 1;
+    const before = value.slice(sentenceStart, start);
+    if (NEGATION_RE.test(before)) continue;
+
+    const after = value.slice(end, Math.min(value.length, end + 40));
+    if (/^\s*(?:isn'?t|is\s+not|not)\b/i.test(after)) continue;
+
+    const rest = value.slice(end);
+    const endMatch = rest.search(/[.!?\n]/);
+    const sentenceEnd = endMatch === -1 ? value.length : end + endMatch;
+    const sentence = value.slice(sentenceStart, sentenceEnd + 1);
+    if (
+      sentence.trim().endsWith("?") &&
+      !/\b(?:can|could|would|will|please|should)\b/i.test(sentence)
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function resetSession(sessionID, text, isChild = false, parentID = null) {
   const fast = !isChild && isFastPrompt(text);
   const plan = !isChild && isPlanPrompt(text);
   const planPath = plan ? extractPlanPath(text) : null;
   const phases = plan ? loadPlan(planPath) : [];
+  const parent = isChild && parentID ? sessions.get(parentID) : null;
+  const shipAuthorized = isChild
+    ? Boolean(parent?.shipAuthorized && !parent?.shipCompleted)
+    : isShipAuthorized(text);
 
   sessions.set(sessionID, {
     fast,
@@ -753,9 +814,11 @@ function resetSession(sessionID, text, isChild = false) {
     phases,
     currentPhase: plan ? firstIncomplete(phases) : -1,
     delegatedPhases: new Set(),
+    shipAuthorized,
+    shipCompleted: false,
   });
   log(
-    `start session=${sessionID} fast=${fast} plan=${plan} child=${isChild} phase=${plan ? firstIncomplete(phases) + 1 : 0} mode=${currentMode()} chars=${String(text || "").length}`,
+    `start session=${sessionID} fast=${fast} plan=${plan} child=${isChild} ship=${shipAuthorized} phase=${plan ? firstIncomplete(phases) + 1 : 0} mode=${currentMode()} chars=${String(text || "").length}`,
   );
 }
 
@@ -824,6 +887,27 @@ function deny(sessionID, reason, meta = {}) {
 /** Which stable rule id a git branch violation belongs to. */
 function gitViolationRule(reason) {
   return /protected branch/.test(reason) ? "protected-branch" : "branch-convention";
+}
+
+/** The ship action a shell command performs, if any. */
+function shipAction(command) {
+  for (const segment of commandSegments(command)) {
+    for (const candidate of commandCandidates(segment)) {
+      const gitWrite = candidate.match(GIT_WRITE_RE);
+      if (gitWrite && gitWrite[1].toLowerCase() === "push") {
+        return { label: "git push", completesPr: false };
+      }
+      const ghShip = candidate.match(GH_SHIP_RE);
+      if (ghShip) {
+        const verb = ghShip[1] ? `gh pr ${ghShip[1].toLowerCase()}` : "gh release create";
+        return {
+          label: verb,
+          completesPr: verb === "gh pr create" || verb === "gh pr merge",
+        };
+      }
+    }
+  }
+  return null;
 }
 
 function explicitPhase(args = {}) {
@@ -923,6 +1007,27 @@ export function shouldBlock(sessionID, tool, args = {}, context = {}) {
       });
       return currentMode() !== "log";
     }
+
+    const ship = shipAction(command);
+    if (ship) {
+      if (state.shipCompleted) {
+        deny(
+          sessionID,
+          `ship-authorization: "${ship.label}" is blocked because a PR was already completed in this request. Wait for the user to explicitly ask for another push or PR.`,
+          { rule: "ship-after-pr", command, cwd: repoDir, agent },
+        );
+        return currentMode() !== "log";
+      }
+      if (!state.shipAuthorized) {
+        deny(
+          sessionID,
+          `ship-authorization: "${ship.label}" requires explicit authorization in the current user request (for example "commit and push" or "open a PR"). Authorization is per request and resets on every new prompt and after a completed PR; do not push or open a PR on your own.`,
+          { rule: "ship-authorization", command, cwd: repoDir, agent },
+        );
+        return currentMode() !== "log";
+      }
+      if (ship.completesPr) state.shipCompleted = true;
+    }
   }
 
   if (SECRET_PATH_TOOLS.has(tool)) {
@@ -1015,14 +1120,16 @@ export async function setup(ctx) {
     const sessionID = event.sessionID || "default";
 
     let isChild = false;
+    let parentID = null;
     try {
       const session = await ctx.session.get({ sessionID });
-      isChild = Boolean(session?.parentID);
+      parentID = session?.parentID || null;
+      isChild = Boolean(parentID);
     } catch (error) {
       log(`session-get-failed session=${sessionID} error=${error?.message || error}`);
     }
 
-    resetSession(sessionID, text, isChild);
+    resetSession(sessionID, text, isChild, parentID);
   });
 
   await ctx.tool.hook("execute.before", (event) => {
