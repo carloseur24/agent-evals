@@ -9,6 +9,7 @@ import plugin, {
   isPlanPrompt,
   isDirectMutation,
   isPlanFile,
+  isShipAuthorized,
   parsePlan,
   shouldBlock,
 } from "../plugins/harness-guard.js";
@@ -77,6 +78,18 @@ assert.equal(isDirectMutation("edit", {}), true);
 assert.equal(isDirectMutation("shell", { command: "git status --short" }), false);
 assert.equal(isDirectMutation("shell", { command: "sed -i 's/a/b/' foo.css" }), true);
 assert.equal(isDirectMutation("shell", { command: "cat foo.css > bar.css" }), true);
+
+// Ship authorization is explicit per user request, never inferred from a mention.
+assert.equal(isShipAuthorized("commit and push"), true);
+assert.equal(isShipAuthorized("ship it"), true);
+assert.equal(isShipAuthorized("open a new PR"), true);
+assert.equal(isShipAuthorized("the harness should be a new pr"), true);
+assert.equal(isShipAuthorized("fix the typo in README.md"), false);
+assert.equal(isShipAuthorized("don't push anything"), false);
+assert.equal(isShipAuthorized("do not open a PR"), false);
+assert.equal(isShipAuthorized("fix it without pushing"), false);
+assert.equal(isShipAuthorized("why did you push?"), false);
+assert.equal(isShipAuthorized("don't touch PR 829 whatsoever"), false);
 
 // Fast budget: four lookups, then edit or ask.
 await prompt("fast", "in assets/css/widgets.style.css change padding to 1rem");
@@ -207,8 +220,91 @@ try {
   });
   git("checkout", "-q", "-b", "agent-evals/feat-valid-branch");
 
-  // A conforming feature branch may commit and push its own branch.
+  // A conforming feature branch may commit, but push needs an explicit request.
   await before("branch", "shell", { command: "git commit -m test" });
+  await assert.rejects(
+    async () =>
+      before("branch", "shell", {
+        command: "git push origin agent-evals/feat-valid-branch",
+      }),
+    /requires explicit authorization/,
+  );
+  await assert.rejects(
+    async () =>
+      before("branch", "shell", {
+        command: 'bash -c "git push origin agent-evals/feat-valid-branch"',
+      }),
+    /requires explicit authorization/,
+  );
+  await assert.rejects(
+    async () =>
+      before("branch", "shell", {
+        command: "gh pr create --base main --title test --body test",
+      }),
+    /requires explicit authorization/,
+  );
+
+  // Explicit user requests authorize the current push/PR action only.
+  await prompt("branch", "commit and push this branch");
+  await before("branch", "shell", {
+    command: "git push origin agent-evals/feat-valid-branch",
+  });
+  await prompt("branch", "fix the typo in README.md");
+  await assert.rejects(
+    async () =>
+      before("branch", "shell", {
+        command: "git push origin agent-evals/feat-valid-branch",
+      }),
+    /requires explicit authorization/,
+  );
+
+  // A delegated child inherits the parent's authorization and cannot create
+  // its own by wording the subagent task prompt.
+  parentIDs.set("ship-child", "branch");
+  await prompt("ship-child", "do the delegated work");
+  await assert.rejects(
+    async () =>
+      before("ship-child", "shell", {
+        command: "git push origin agent-evals/feat-valid-branch",
+      }),
+    /requires explicit authorization/,
+  );
+  await prompt("branch", "ship it");
+  await prompt("ship-child", "do the delegated work");
+  await before("ship-child", "shell", {
+    command: "git push origin agent-evals/feat-valid-branch",
+  });
+  await prompt("branch", "fix the typo in README.md");
+  parentIDs.set("ship-child-2", "branch");
+  await prompt("ship-child-2", "commit and push");
+  await assert.rejects(
+    async () =>
+      before("ship-child-2", "shell", {
+        command: "git push origin agent-evals/feat-valid-branch",
+      }),
+    /requires explicit authorization/,
+  );
+
+  // Opening a PR consumes the authorization until the next explicit request.
+  await prompt("branch", "open a PR");
+  await before("branch", "shell", {
+    command: "gh pr create --base main --title test --body test",
+  });
+  await assert.rejects(
+    async () =>
+      before("branch", "shell", {
+        command: "git push origin agent-evals/feat-valid-branch",
+      }),
+    /already completed in this request/,
+  );
+  await assert.rejects(
+    async () =>
+      before("branch", "shell", {
+        command: "gh pr merge 1 --squash",
+      }),
+    /already completed in this request/,
+  );
+  await prompt("branch", "fix and push the follow-up change");
   await before("branch", "shell", {
     command: "git push origin agent-evals/feat-valid-branch",
   });
