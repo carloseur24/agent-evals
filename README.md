@@ -34,7 +34,7 @@ docs/quick-agent.md       quick-agent architecture and V2 mapping
 docs/operator-agent.md    operator agent: tool-free terminal answers
 scripts/                  run, install, doctor, validate, from-session, new-case
 guardrails/
-  plugins/harness-guard.js      fast-change budget and per-phase plan gate
+  plugins/harness-guard.js      fast budget, plan gate, and ship authorization
   agents/plan-orchestrator.md   plan executor with edit and shell denied
   instructions/harness-invariants.md  source of the managed AGENTS.md block
   tests/harness-guard.test.mjs  deterministic guard self-test
