@@ -104,5 +104,29 @@ renaming the checkout changes it automatically. For example,
 `chore`, `docs`, `test`, `refactor`, `perf`, `ci`, `build`, `style`. The
 description is lowercase letters, digits, and hyphens, starting with a letter or
 digit. The guard refuses `git switch -c` / `git checkout -b` with a
-non-conforming name and refuses a write on a non-conforming branch.
+non-conforming name, refuses switching onto an existing non-conforming branch
+(for example a parked `wip/...` ref), and refuses a write on a non-conforming
+branch. Read-only switches to `main` / `master` stay allowed.
+
+Direct pushes to `main` or `master` are refused from every branch and in every
+refspec shape (`main`, `HEAD:main`, `refs/heads/main`, `+HEAD:main`,
+`--delete origin main`, `--all`, `--mirror`); changes reach `main` only through
+a pull request merge.
+
+`gh pr merge` (and the equivalent GitHub merge API calls) is refused unless the
+owner explicitly asks to merge in the current turn; `/ship` and `git-ship` end
+at an open pull request. Squash merges are always refused (`--squash`, `-s`,
+`merge_method=squash`) even when merging is authorized — use `--merge` /
+`merge_method=merge` so history keeps merge commits. Shell redirections
+(`2>&1`, `> file`) are stripped before push refspecs are parsed, so they are
+never mistaken for branch names.
+
+## Hook bypasses
+
+The pre-push hook is the only free gate before code reaches the remote, so the
+guard refuses `git push --no-verify`, `git commit --no-verify` / `-n`,
+`SKIP_CHECKS=1 git push`, and `git config ...skipPrePush...` unless the owner
+explicitly requests the bypass in the current prompt. Shell wrappers (`bash -c`,
+`env`, `xargs`, ...) are unwrapped before the check, and a prompt that forbids
+the bypass (`never use --no-verify`) does not authorize it.
 
