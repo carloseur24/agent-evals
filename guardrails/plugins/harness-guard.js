@@ -70,9 +70,28 @@ const GIT_WRITE_RE =
   /^\s*(?:\(\s*)?(?:(?:[A-Za-z_]\w*=\S*)\s+)*(?:command\s+|exec\s+)?git(?:\s+(?:-C\s+(?:\S+|"[^"]*"|'[^']*')|-c\s+(?:\S+|"[^"]*"|'[^']*')|--?[\w-]+(?:=\S+)?))*\s+(commit|push|merge)\b/;
 const GIT_CREATE_RE =
   /^\s*(?:\(\s*)?(?:(?:[A-Za-z_]\w*=\S*)\s+)*(?:command\s+|exec\s+)?git(?:\s+(?:-C\s+(?:\S+|"[^"]*"|'[^']*')|-c\s+(?:\S+|"[^"]*"|'[^']*')|--?[\w-]+(?:=\S+)?))*\s+(?:switch|checkout)\s+(?:-[\w-]+\s+)*(?:-c|-C|-b|-B|--create|--force-create|--branch)\s+(\S+)/;
+const GIT_SWITCH_RE =
+  /^\s*(?:\(\s*)?(?:(?:[A-Za-z_]\w*=\S+)\s+)*(?:command\s+|exec\s+)?git(?:\s+(?:-C\s+(?:\S+|"[^"]*"|'[^']*')|-c\s+(?:\S+|"[^"]*"|'[^']*')|--?[\w-]+(?:=\S+)?))*\s+(?:switch|checkout)\s+(.*)$/;
+const GH_PR_MERGE_RE =
+  /\bgh\b.*\bpr\s+merge\b|\bgh\s+api\b.*(?:\/pulls\/[^/\s]+\/merge\b|mergePullRequest\b)/i;
+// Squash merges are forbidden even when the owner authorizes a merge: history
+// reaches main through a merge commit only (`gh pr merge --merge`).
+const GH_PR_MERGE_SQUASH_FLAG_RE = /(?:^|\s)(?:--squash|-[A-Za-z]*s[A-Za-z]*)(?=\s|$)/;
+const GH_API_SQUASH_RE = /merge_method\s*["']?\s*[:=]\s*["']?\s*squash/i;
+const MERGE_AUTH_RE =
+  /\b(?:merge|mergea|mergear|mergealo|mergeala|squash|fusiona|fusionar)\b/i;
+const MERGE_DENY_RE =
+  /\b(?:do\s+not|don't|never)\s+merge\b|\bno\s+(?:lo\s+)?merge\b|\bsin\s+merge(?:ar)?\b/i;
 const COMMAND_TOOLS = new Set(["shell", "bash"]);
 const GIT_PUSH_RE =
   /^\s*git(?:\s+(?:-C\s+(?:\S+|"[^"]*"|'[^']*')|-c\s+(?:\S+|"[^"]*"|'[^']*')|--?[\w-]+(?:=\S+)?))*\s+push\b/;
+// The pre-push hook is the only free gate before code reaches the remote.
+// `--no-verify` and the hook's own bypasses may only be used when the owner
+// explicitly asks in the current prompt.
+const BYPASS_AUTH_RE =
+  /\bno-verify\b|\bSKIP_CHECKS\b|\bskip(?:ping)?\s+(?:the\s+)?(?:pre-?push|hooks?|checks?)\b|\b(?:bypass|omit|omitir|saltar)\b[^\n]{0,40}\b(?:pre-?push|hook|checks?)\b/i;
+const BYPASS_DENY_RE =
+  /\b(?:do\s+not|don't|never)\b[^\n]{0,40}(?:--no-verify|SKIP_CHECKS|skip\s+(?:the\s+)?(?:pre-?push|hooks?|checks?))\b/i;
 const GIT_RESET_RE =
   /^\s*git(?:\s+(?:-C\s+(?:\S+|"[^"]*"|'[^']*')|-c\s+(?:\S+|"[^"]*"|'[^']*')|--?[\w-]+(?:=\S+)?))*\s+reset\b/;
 const SECRET_PATH_TOOLS = new Set([
@@ -128,6 +147,7 @@ const WRAPPER_COMMANDS = new Set([
 
 let baseDir = process.cwd();
 const sessions = new Map();
+const sessionDirs = new Map();
 
 function currentMode() {
   return (process.env.HARNESS_GUARD || "enforce").toLowerCase();
@@ -250,8 +270,15 @@ function protectedRefspec(refspec) {
   return PROTECTED_BRANCHES.has(name) ? name : null;
 }
 
+/** Drop shell redirections so `2>&1` / `> file` never read as refspecs. */
+function stripRedirections(text) {
+  return String(text || "")
+    .replace(/(?:^|\s)\d*>&\d+(?=\s|$)/g, " ")
+    .replace(/(?:^|\s)(?:\d*>>?|\d*<<?|&>>?)(?:\s*(?:"[^"]*"|'[^']*'|\S+))?/g, " ");
+}
+
 function pushTargetsProtected(tail) {
-  const words = shellWords(tail);
+  const words = shellWords(stripRedirections(tail));
   if (words.includes("--all") || words.includes("--mirror")) {
     return "all branches, including protected ones";
   }
@@ -262,6 +289,38 @@ function pushTargetsProtected(tail) {
     if (branch) return `protected branch "${branch}"`;
   }
   return null;
+}
+
+/**
+ * Branch names a push would create or update on the remote. Covers explicit
+ * refspecs (`src:dst`, `refs/heads/name`) and skips tags and `HEAD` (whose
+ * destination is the current branch, already checked separately).
+ */
+function pushTargetNames(tail, repoDir) {
+  const words = shellWords(stripRedirections(tail));
+  if (
+    words.includes("--all") ||
+    words.includes("--mirror") ||
+    words.includes("--tags") ||
+    words.includes("--follow-tags")
+  ) {
+    return [];
+  }
+  const positionals = words.filter((word) => !word.startsWith("-"));
+  const names = [];
+  for (const refspec of positionals.slice(1)) {
+    const value = refspec.replace(/^\+/, "");
+    if (value.startsWith("refs/tags/") || value === "tag") continue;
+    const destination = value.includes(":") ? value.split(":").pop() : value;
+    if (!destination || destination === "HEAD") {
+      const current = currentBranch(repoDir);
+      if (current) names.push(current);
+      continue;
+    }
+    const name = destination.replace(/^refs\/heads\//, "");
+    if (name) names.push(name);
+  }
+  return names;
 }
 
 /**
@@ -360,7 +419,9 @@ function forcePushViolation(command) {
     for (const candidate of commandCandidates(segment)) {
       const match = candidate.match(GIT_PUSH_RE);
       if (!match) continue;
-      const words = shellWords(candidate.slice(match.index + match[0].length));
+      const words = shellWords(
+        stripRedirections(candidate.slice(match.index + match[0].length)),
+      );
       const positionals = [];
       for (const word of words) {
         if (word.startsWith("-")) {
@@ -575,7 +636,7 @@ function branchConvention(repoDir) {
   };
 }
 
-function repoDirFor(args = {}) {
+function repoDirFor(args = {}, context = {}) {
   const workdir = args.cwd || args.workdir;
   const command = shellCommand("shell", args);
   const gitDir = gitDirFromCommand(command);
@@ -583,6 +644,13 @@ function repoDirFor(args = {}) {
   const cdDir = cdDirFromCommand(command);
   if (cdDir) return absolutePath(cdDir, workdir);
   if (workdir) return absolutePath(workdir);
+  // Several project plugins can be installed at once, and each module keeps
+  // its own load-time baseDir. A shell call without an explicit workdir runs
+  // in the session's directory, not in this module's baseDir, so trusting
+  // baseDir here judges another project's branch (a false "protected branch
+  // main"). Prefer the session directory; fall back to baseDir only when the
+  // hook cannot supply one.
+  if (context.directory) return absolutePath(context.directory);
   return baseDir;
 }
 
@@ -593,6 +661,117 @@ function shellCommand(tool, args = {}) {
 
 function conventionReason(name, convention) {
   return `branch "${name}" does not match ${convention.description} (allowed types: ${convention.types}). Switch to a conforming branch before writing to git.`;
+}
+
+/** True when a local branch or its origin remote-tracking branch exists. */
+function branchExists(repoDir, branch) {
+  const clean = String(branch || "")
+    .replace(/^refs\/heads\//, "")
+    .replace(/^origin\//, "");
+  if (!clean) return false;
+  for (const ref of [`refs/heads/${clean}`, `refs/remotes/origin/${clean}`]) {
+    try {
+      execFileSync("git", ["-C", repoDir, "show-ref", "--verify", "--quiet", ref], {
+        stdio: "ignore",
+        timeout: 5000,
+      });
+      return true;
+    } catch {
+      // ref absent; try the next one
+    }
+  }
+  return false;
+}
+
+/**
+ * Refuse switching onto an existing non-conforming branch (for example a
+ * parked `wip/...` ref). The convention applies to every branch an agent
+ * works on, not only branches it creates. Protected branches stay switchable
+ * for read-only work.
+ */
+function switchBranchViolation(candidate, convention, repoDir) {
+  const match = candidate.match(GIT_SWITCH_RE);
+  if (!match) return null;
+  const words = shellWords(stripRedirections(match[1]));
+  let target = null;
+  for (const word of words) {
+    if (word === "--") break;
+    if (word === "-t" || word === "--track") continue;
+    if (word.startsWith("-")) continue;
+    target = word;
+    break;
+  }
+  if (!target || target === "-" || target === "@{-1}") return null;
+  const name = target.replace(/^origin\//, "");
+  if (PROTECTED_BRANCHES.has(name)) return null;
+  if (convention.pattern.test(name)) return null;
+  if (!branchExists(repoDir, target)) return null;
+  return `switching to "${target}": ${conventionReason(target, convention)}`;
+}
+
+/**
+ * A PR merge is a remote merge into the protected branch. The /ship contract
+ * ends at an open pull request; only an explicit owner merge request in the
+ * current prompt unlocks `gh pr merge`. Squash merges stay refused even when
+ * authorized: history reaches main through a merge commit only.
+ */
+function prMergeViolation(command, prompt) {
+  const text = String(prompt || "");
+  const authorized = MERGE_AUTH_RE.test(text) && !MERGE_DENY_RE.test(text);
+  for (const segment of commandSegments(command)) {
+    for (const candidate of commandCandidates(segment)) {
+      if (!GH_PR_MERGE_RE.test(candidate)) continue;
+      if (!authorized) {
+        return `PR merge: "${candidate.trim()}" is refused. /ship ends at an open PR; merge only when the owner explicitly asks to merge in the current turn.`;
+      }
+      if (
+        /\bgh\s+pr\s+merge\b/i.test(candidate) &&
+        GH_PR_MERGE_SQUASH_FLAG_RE.test(candidate)
+      ) {
+        return `Squash merge: "${candidate.trim()}" is forbidden. Merge PRs with a merge commit (gh pr merge --merge); --squash and -s are not allowed.`;
+      }
+      if (/\bgh\s+api\b/i.test(candidate) && GH_API_SQUASH_RE.test(candidate)) {
+        return `Squash merge: "${candidate.trim()}" is forbidden. Use merge_method=merge; squash is not allowed.`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Refuse hook bypasses (`--no-verify`, `git commit -n`, `SKIP_CHECKS=1`,
+ * `branch.*.skipPrePush`) on a git write unless the owner's current prompt
+ * explicitly asks for the bypass. The pre-push hook is the only gate that
+ * runs before a push, so skipping it needs consent in the same turn.
+ */
+function hookBypassViolation(command, prompt) {
+  const text = String(prompt || "");
+  const authorized = BYPASS_AUTH_RE.test(text) && !BYPASS_DENY_RE.test(text);
+  if (authorized) return null;
+
+  for (const segment of commandSegments(command)) {
+    for (const candidate of commandCandidates(segment)) {
+      const match = candidate.match(GIT_WRITE_RE);
+      if (!match) continue;
+      const verb = match[1].toLowerCase();
+      const words = shellWords(stripRedirections(candidate));
+      const noVerify =
+        words.includes("--no-verify") ||
+        (verb === "commit" && words.some((word) => word === "-n"));
+      if (noVerify) {
+        return `hook bypass: "${candidate.trim()}" uses --no-verify, which skips the pre-push checks. Use --no-verify only when the owner explicitly requests it in the current turn.`;
+      }
+    }
+  }
+
+  if (/\bSKIP_CHECKS\s*=\s*["']?1\b/.test(command) && /\bgit\b[\s\S]*\bpush\b/.test(command)) {
+    return `hook bypass: SKIP_CHECKS=1 skips the pre-push checks. Use it only when the owner explicitly requests it in the current turn.`;
+  }
+  if (/\bgit\b[\s\S]*\bconfig\b[\s\S]*\bskipPrePush\b/.test(command)) {
+    return `hook bypass: setting branch.*.skipPrePush skips the pre-push checks. Use it only when the owner explicitly requests it in the current turn.`;
+  }
+
+  return null;
 }
 
 /**
@@ -611,21 +790,28 @@ function gitBranchViolation(command, repoDir) {
         continue;
       }
 
+      const switched = switchBranchViolation(candidate, convention, repoDir);
+      if (switched) return switched;
+
       const match = candidate.match(GIT_WRITE_RE);
       if (!match) continue;
       const verb = match[1].toLowerCase();
       if (verb === "push") {
-        const target = pushTargetsProtected(
-          candidate.slice(match.index + match[0].length),
-        );
+        const tail = candidate.slice(match.index + match[0].length);
+        const target = pushTargetsProtected(tail);
         if (target) {
           return `git push targets ${target}. Push a feature branch or open a pull request.`;
+        }
+        for (const name of pushTargetNames(tail, repoDir)) {
+          if (!convention.pattern.test(name)) {
+            return `git push targets "${name}": ${conventionReason(name, convention)}`;
+          }
         }
       }
       const branch = currentBranch(repoDir);
       if (!branch) continue;
       if (PROTECTED_BRANCHES.has(branch)) {
-        return `protected branch "${branch}": git ${verb} is blocked. Switch to a feature branch before writing to git.`;
+        return `protected branch "${branch}" (${repoDir}): git ${verb} is blocked. Switch to a feature branch before writing to git.`;
       }
       if (!convention.pattern.test(branch)) return conventionReason(branch, convention);
     }
@@ -722,6 +908,7 @@ function sessionFor(sessionID) {
   let state = sessions.get(sessionID);
   if (!state) {
     state = {
+      prompt: "",
       fast: false,
       plan: false,
       fastLookups: 0,
@@ -744,6 +931,7 @@ function resetSession(sessionID, text, isChild = false) {
   const phases = plan ? loadPlan(planPath) : [];
 
   sessions.set(sessionID, {
+    prompt: String(text || ""),
     fast,
     plan,
     fastLookups: 0,
@@ -895,7 +1083,7 @@ export function shouldBlock(sessionID, tool, args = {}, context = {}) {
   const command = shellCommand(tool, args);
   const targets = pathArgs(args);
   if (command) {
-    const repoDir = repoDirFor(args);
+    const repoDir = repoDirFor(args, context);
     const force = forcePushViolation(command);
     if (force) {
       deny(sessionID, force, { rule: "force-push", command, cwd: repoDir, agent });
@@ -910,6 +1098,18 @@ export function shouldBlock(sessionID, tool, args = {}, context = {}) {
         cwd: repoDir,
         agent,
       });
+      return currentMode() !== "log";
+    }
+
+    const merge = prMergeViolation(command, state.prompt);
+    if (merge) {
+      deny(sessionID, merge, { rule: "pr-merge", command, cwd: repoDir, agent });
+      return currentMode() !== "log";
+    }
+
+    const bypass = hookBypassViolation(command, state.prompt);
+    if (bypass) {
+      deny(sessionID, bypass, { rule: "hook-bypass", command, cwd: repoDir, agent });
       return currentMode() !== "log";
     }
 
@@ -1016,8 +1216,10 @@ export async function setup(ctx) {
 
     let isChild = false;
     try {
-      const session = await ctx.session.get({ sessionID });
+      const session = unwrapSession(await ctx.session.get({ sessionID }));
       isChild = Boolean(session?.parentID);
+      const directory = sessionDirectoryOf(session);
+      if (directory && !sessionDirs.has(sessionID)) sessionDirs.set(sessionID, directory);
     } catch (error) {
       log(`session-get-failed session=${sessionID} error=${error?.message || error}`);
     }
@@ -1025,9 +1227,46 @@ export async function setup(ctx) {
     resetSession(sessionID, text, isChild);
   });
 
-  await ctx.tool.hook("execute.before", (event) => {
-    shouldBlock(event.sessionID || "default", event.tool, event.input || {}, event);
+  await ctx.tool.hook("execute.before", async (event) => {
+    const sessionID = event.sessionID || "default";
+    const directory = await sessionDirectory(ctx, sessionID);
+    shouldBlock(sessionID, event.tool, event.input || {}, { ...event, directory });
   });
+}
+
+/**
+ * Unwrap the API's `{ data }` envelope when the plugin client keeps it.
+ * Some client paths return the session directly.
+ */
+function unwrapSession(session) {
+  if (session && typeof session === "object" && "data" in session) return session.data;
+  return session;
+}
+
+/**
+ * Working directory of a V2 session. The SDK Session puts `directory` at the
+ * top level; some command responses nest it under `location`. Accept both so
+ * a schema difference can never make the guard fall back to a stale baseDir.
+ */
+function sessionDirectoryOf(session) {
+  const row = unwrapSession(session);
+  const directory = row?.location?.directory || row?.directory;
+  return directory ? String(directory) : null;
+}
+
+/** Session working directory, cached per session; null when unavailable. */
+async function sessionDirectory(ctx, sessionID) {
+  const cached = sessionDirs.get(sessionID);
+  if (cached) return cached;
+  let directory = null;
+  try {
+    const session = await ctx.session.get({ sessionID });
+    directory = sessionDirectoryOf(session);
+  } catch (error) {
+    log(`session-get-failed session=${sessionID} error=${error?.message || error}`);
+  }
+  if (directory) sessionDirs.set(sessionID, directory);
+  return directory;
 }
 
 /**

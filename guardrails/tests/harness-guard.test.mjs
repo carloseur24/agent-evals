@@ -19,13 +19,21 @@ process.env.HARNESS_GUARD = "enforce";
 
 const hooks = {};
 const parentIDs = new Map();
+const sessionDirectories = new Map();
 const ctx = {
   location: { directory: process.cwd() },
   session: {
     hook: async (name, callback) => {
       hooks[name] = callback;
     },
-    get: async ({ sessionID }) => ({ parentID: parentIDs.get(sessionID) }),
+    // Match the real V2 payload: the session arrives in a `{ data }` envelope
+    // with its directory at the top level (the SDK Session shape).
+    get: async ({ sessionID }) => ({
+      data: {
+        parentID: parentIDs.get(sessionID),
+        directory: sessionDirectories.get(sessionID),
+      },
+    }),
   },
   tool: {
     hook: async (name, callback) => {
@@ -212,12 +220,32 @@ try {
   await before("branch", "shell", {
     command: "git push origin agent-evals/feat-valid-branch",
   });
-
-  // A push that names a protected branch is blocked from a feature branch.
+  // Pushing a non-conforming destination branch must be refused even from a
+  // conforming current branch, so the remote cannot be polluted.
   await assert.rejects(
-    async () => before("branch", "shell", { command: "git push origin main" }),
-    /targets protected branch "main"/,
+    async () =>
+      before("branch", "shell", {
+        command: "git push origin HEAD:unknown-project/feat-wrong-destination",
+      }),
+    /does not match agent-evals\/<type>-<short-description>/,
   );
+
+  // A push that names a protected branch is blocked from a feature branch,
+  // in every refspec shape; changes reach main only through a PR merge.
+  for (const command of [
+    "git push origin main",
+    "git push -u origin HEAD:main",
+    "git push origin HEAD:refs/heads/main",
+    "git push origin +HEAD:main",
+    "git push --delete origin main",
+    "git push --all",
+  ]) {
+    await assert.rejects(
+      async () => before("branch", "shell", { command }),
+      /targets (?:protected branch "main"|all branches, including protected ones)|force-push/,
+      `push to main was not blocked: ${command}`,
+    );
+  }
 
   // A branch that exists but breaks the convention cannot commit.
   git("checkout", "-q", "-b", "feature/invalid-name");
@@ -275,9 +303,192 @@ try {
       }),
     /does not match agent-evals\/<type>-<short-description>/,
   );
+
+  // Switching onto an existing non-conforming branch (for example a parked
+  // wip/... ref) is refused; conforming and protected branches stay reachable.
+  // Materialise a real commit so branch refs exist for the history checks.
+  git(
+    "-c",
+    "user.name=t",
+    "-c",
+    "user.email=t@t",
+    "commit",
+    "-q",
+    "--allow-empty",
+    "-m",
+    "init",
+  );
+  git("checkout", "-q", "-b", "wip/parked");
+  git("checkout", "-q", "api.example.com/feat-project-branch");
+  await assert.rejects(
+    async () =>
+      before("branch", "shell", { command: `cd ${branchRepo} && git switch wip/parked` }),
+    /switching to "wip\/parked".*does not match/,
+  );
+  await assert.rejects(
+    async () =>
+      before("branch", "shell", { command: `cd ${branchRepo} && git checkout wip/parked` }),
+    /switching to "wip\/parked".*does not match/,
+  );
+  await before("branch", "shell", {
+    command: `cd ${branchRepo} && git switch api.example.com/feat-project-branch`,
+  });
+
+  // Shell redirections are not refspecs: `2>&1` must not be judged as a
+  // non-conforming destination branch.
+  await before("branch", "shell", {
+    command: `cd ${branchRepo} && git push -u origin api.example.com/feat-project-branch 2>&1 | tail -20`,
+  });
+
+  // Hook bypasses: the pre-push checks are the only gate before a push, so
+  // `--no-verify`, `SKIP_CHECKS=1`, and `skipPrePush` are refused unless the
+  // owner explicitly asks for the bypass in the current prompt.
+  await prompt("no-verify", "push the branch");
+  for (const gitCommand of [
+    "git push --no-verify origin api.example.com/feat-project-branch",
+    "git commit --no-verify -m test",
+    "git commit -n -m test",
+    'bash -c "git push --no-verify origin api.example.com/feat-project-branch"',
+    "SKIP_CHECKS=1 git push origin api.example.com/feat-project-branch",
+    "git config branch.api.example.com/feat-project-branch.skipPrePush true",
+  ]) {
+    const command = `cd ${branchRepo} && ${gitCommand}`;
+    await assert.rejects(
+      async () => before("no-verify", "shell", { command }),
+      /hook bypass/,
+      `hook bypass was not blocked: ${command}`,
+    );
+  }
+  await before("no-verify", "shell", {
+    command: `cd ${branchRepo} && git commit -m test`,
+  });
+
+  await prompt("no-verify-denied", "push the branch, never use --no-verify");
+  await assert.rejects(
+    async () =>
+      before("no-verify-denied", "shell", {
+        command: `cd ${branchRepo} && git push --no-verify origin api.example.com/feat-project-branch`,
+      }),
+    /hook bypass/,
+  );
+
+  await prompt("no-verify-allowed", "ok push it with --no-verify this once");
+  await before("no-verify-allowed", "shell", {
+    command: `cd ${branchRepo} && git push --no-verify origin api.example.com/feat-project-branch`,
+  });
+  await before("no-verify-allowed", "shell", {
+    command: `cd ${branchRepo} && SKIP_CHECKS=1 git push origin api.example.com/feat-project-branch`,
+  });
 } finally {
   rmSync(branchRoot, { recursive: true, force: true });
 }
+
+// Regression: several project plugins are loaded at once, and each keeps its
+// own load-time baseDir. A git write must be judged against the branch of the
+// session's repo, not against whichever plugin instance loaded last.
+const multiRoot = mkdtempSync(join(tmpdir(), "harness-guard-multi-"));
+const pluginRepo = join(multiRoot, "plugin-repo");
+const sessionRepo = join(multiRoot, "session-repo");
+for (const repo of [pluginRepo, sessionRepo]) {
+  mkdirSync(repo);
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo, stdio: "ignore" });
+}
+// An unborn branch exposes no refs, so repoName() cannot infer the project
+// prefix from branch history. Give each repo one commit first.
+for (const repo of [pluginRepo, sessionRepo]) {
+  execFileSync(
+    "git",
+    ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"],
+    { cwd: repo, stdio: "ignore" },
+  );
+}
+execFileSync("git", ["-C", sessionRepo, "checkout", "-q", "-b", "agent-evals/feat-topic"], {
+  stdio: "ignore",
+});
+try {
+  await plugin.setup({ ...ctx, location: { directory: pluginRepo } });
+
+  // Session working on a feature branch: allowed even though the plugin's
+  // baseDir sits on main (the historical false "protected branch main").
+  sessionDirectories.set("multi-feature", sessionRepo);
+  await before("multi-feature", "shell", { command: "git commit -m test" });
+
+  // The prompt hook caches the session directory too; it must unwrap the V2
+  // `{ data }` envelope and read the session's own directory.
+  sessionDirectories.set("multi-prompt", sessionRepo);
+  await prompt("multi-prompt", "continue the work");
+  await before("multi-prompt", "shell", { command: "git commit -m test" });
+
+  // Creating a branch is judged against the session repo, never the plugin's
+  // baseDir repo: a prefix from the baseDir repo is refused and the session
+  // repo's own prefix is accepted.
+  await assert.rejects(
+    async () =>
+      before("multi-prompt", "shell", {
+        command: "git switch -c plugin-repo/feat-wrong-repo-prefix",
+      }),
+    /does not match agent-evals\/<type>-<short-description>/,
+  );
+  await before("multi-prompt", "shell", {
+    command: "git switch -c agent-evals/feat-right-repo-prefix",
+  });
+
+  // Session working on main is still blocked, and the message names the repo.
+  sessionDirectories.set("multi-main", pluginRepo);
+  await assert.rejects(
+    async () => before("multi-main", "shell", { command: "git commit -m test" }),
+    (error) => error.message.includes(pluginRepo) && error.message.includes("main"),
+  );
+} finally {
+  rmSync(multiRoot, { recursive: true, force: true });
+}
+
+// A PR merge is a remote merge into main; /ship stops at an open PR. Only an
+// explicit owner merge instruction in the current prompt unlocks `gh pr merge`.
+await prompt("ship-session", "ship it");
+await assert.rejects(
+  async () =>
+    before("ship-session", "shell", { command: "gh pr merge 128 --squash --delete-branch" }),
+  /PR merge/,
+);
+await assert.rejects(
+  async () =>
+    before("ship-session", "shell", {
+      command: "gh api -X PUT repos/carloseur24/fastcatalog/pulls/128/merge",
+    }),
+  /PR merge/,
+);
+await before("ship-session", "shell", { command: "gh pr view 128" });
+await prompt("ship-no-merge", "ship it, do not merge");
+await assert.rejects(
+  async () => before("ship-no-merge", "shell", { command: "gh pr merge 128" }),
+  /PR merge/,
+);
+await prompt("merge-session", "merge PR #128 now");
+await before("merge-session", "shell", {
+  command: "gh pr merge 128 --merge --delete-branch",
+});
+// Squash merges stay refused even when the owner authorizes the merge.
+await assert.rejects(
+  async () =>
+    before("merge-session", "shell", {
+      command: "gh pr merge 128 --squash --delete-branch",
+    }),
+  /Squash merge/,
+);
+await assert.rejects(
+  async () =>
+    before("merge-session", "shell", { command: "gh pr merge 128 -s --delete-branch" }),
+  /Squash merge/,
+);
+await assert.rejects(
+  async () =>
+    before("merge-session", "shell", {
+      command:
+        "gh api -X PUT repos/carloseur24/fastcatalog/pulls/128/merge -f merge_method=squash",
+    }),
+  /Squash merge/,
+);
 
 // Explanation mode is part of the harness contract, not optional prose.
 const instructions = readFileSync(
